@@ -1,0 +1,195 @@
+--- a/serve/telemetry.py
++++ b/serve/telemetry.py
+@@ -29,6 +29,23 @@
+ # which reads like the counter stepping back and wrapping.  No link carries it (PCIe 6.0 x16 is under 120 GiB/s).
+ PCIE_KB_S_MAX = 150 << 20
+ 
++# NVML field ids for the NVLink data throughput counters (nvml.h): cumulative KiB, summed over all of a card's links
++# when scopeId is UINT_MAX.  Cards without NVLink (or drivers without the field) fail the query and keep the PCIe card.
++NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX = 138
++NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX = 139
++NVML_FI_NVLINK_ALL_LINKS = 0xFFFFFFFF
++
++
++class _NvFieldValue(ctypes.Structure):
++    """nvmlFieldValue_t (nvml.h): the layout matters, NVML fills it in place for nvmlDeviceGetFieldValues."""
++    class _Value(ctypes.Union):
++        _fields_ = [("ull", ctypes.c_ulonglong), ("ll", ctypes.c_longlong), ("d", ctypes.c_double),
++                    ("ui", ctypes.c_uint), ("si", ctypes.c_int)]
++    _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint),
++                ("timestamp", ctypes.c_longlong), ("latencyUsec", ctypes.c_longlong),
++                ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
++                ("value", _Value)]
++
+ 
+ # ------------------------------------------------------------------------------------------------ NVML
+ class _Nvml:
+@@ -40,6 +57,8 @@
+ 
+     def __init__(self, index=0):
+         self.lib = self.dev = None
++        self._nvlink_prev = None
++        self._nvlink_ok = False
+         names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                           "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
+             else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+@@ -62,7 +81,11 @@
+                 self.lib = None
+                 return
+             self.dev = h
+-        except (AttributeError, OSError):
++            fn = getattr(self.lib, "nvmlDeviceGetFieldValues", None)
++            if fn is not None:
++                fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(_NvFieldValue)]
++                fn.restype = ctypes.c_int
++        except (AttributeError, OSError, TypeError):
+             self.lib = None
+ 
+     def ok(self):
+@@ -111,6 +134,8 @@
+         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
+         out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
+         out["pcie_tx_mb"] = self._pcie_mb(0)
++        out["nvlink_rx_mb"], out["nvlink_tx_mb"] = self._nvlink_mb()
++        out["nvlink"] = self._nvlink_ok
+         return out
+ 
+     def _pcie_mb(self, counter):
+@@ -119,6 +144,40 @@
+             kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))
+         return kb / 1024.0 if kb is not None and kb <= PCIE_KB_S_MAX else None
+ 
++    def _nvlink_kib(self):
++        """(rx, tx) cumulative NVLink data payload in KiB over all of the card's links, or None when the card or
++        the driver has no such counter (no NVLink): NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX/TX, scopeId UINT_MAX."""
++        fn = getattr(self.lib, "nvmlDeviceGetFieldValues", None)
++        if fn is None or self.dev is None:
++            return None
++        fv = (_NvFieldValue * 2)()
++        fv[0].fieldId, fv[0].scopeId = NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_FI_NVLINK_ALL_LINKS
++        fv[1].fieldId, fv[1].scopeId = NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, NVML_FI_NVLINK_ALL_LINKS
++        try:
++            if fn(self.dev, 2, fv) != 0:
++                return None
++        except (OSError, ctypes.ArgumentError):
++            return None
++        if fv[0].nvmlReturn != 0 or fv[1].nvmlReturn != 0:
++            return None
++        return fv[0].value.ull, fv[1].value.ull
++
++    def _nvlink_mb(self):
++        """NVLink Rx/Tx data payload in MiB/s over all links, from two counter readings; (None, None) on the first
++        reading, on a reset/wrap, or when the card has no NVLink counters."""
++        now = time.monotonic()
++        cur = self._nvlink_kib()
++        prev, self._nvlink_prev = self._nvlink_prev, (now, cur) if cur is not None else None
++        if cur is None:
++            return None, None
++        self._nvlink_ok = True
++        if prev is None or prev[1] is None:
++            return None, None
++        dt = now - prev[0]
++        if dt <= 0 or cur[0] < prev[1][0] or cur[1] < prev[1][1]:
++            return None, None
++        return (cur[0] - prev[1][0]) / 1024.0 / dt, (cur[1] - prev[1][1]) / 1024.0 / dt
++
+ 
+ # ------------------------------------------------------------------------------------------------ AMD (Linux sysfs)
+ SYSFS = "/sys"
+@@ -2181,9 +2240,11 @@
+             if len(reads) > 1:
+                 def vals(k):
+                     return [r[k] for _, r in reads if r.get(k) is not None]
+-                for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
++                for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb",
++                          "nvlink_rx_mb", "nvlink_tx_mb"):
+                     v = vals(k)
+                     g[k] = sum(v) if v else None
++                g["nvlink"] = any(r.get("nvlink") for _, r in reads)
+                 u = vals("util")
+                 g["util"] = sum(u) / len(u) if u else None
+                 t = vals("temp")
+@@ -2196,7 +2257,9 @@
+                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
+                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
+                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
+-                              "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
++                              "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path"),
++                              "nvlink": r.get("nvlink"), "nvlink_rx_mb": r.get("nvlink_rx_mb"),
++                              "nvlink_tx_mb": r.get("nvlink_tx_mb")}
+                              for (i, r), (_, reader) in zip(reads, self.gpus)]
+             s.update({f"gpu_{k}": v for k, v in g.items()})
+             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+@@ -2255,8 +2318,8 @@
+                 continue
+             with self.lock:
+                 self.now = s
+-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
+-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
++                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "gpu_nvlink_rx_mb",
++                          "cpu", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                     v = s.get(k)
+                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
+             self._wait_next()
+--- a/serve/web/app.js
++++ b/serve/web/app.js
+@@ -709,25 +709,40 @@
+   // each card trains its own link: with several cards the big number is the weakest card's and the line under it
+   // names every card, because one card's "Gen5 x8" said nothing about a second card trained down to x4
+   // (the per-card words follow the big number's rule: the link the card trained, not the lower one it idles at)
+-  // a card that runs narrower than it could - capped to x8 in a x16 slot, or trained down by the board - says both,
+-  // because the narrow number alone reads as a link someone chose
+-  const link = (g) => { const v = g.pcie_gen_max || g.pcie_gen;
+-                        return v ? `Gen${v}${g.pcie_width ? ` x${g.pcie_width}` +
+-                               (g.pcie_width_max > g.pcie_width ? ` of x${g.pcie_width_max}` : "") : ""}` : "–"; };
+-  // the big number with several cards: the one card whose link carries the least (gpu_pcie_bottleneck); the top-level fields are card 0's
+-  const slow = multi && hw.gpu_pcie_bottleneck ? hw.gpu_pcie_bottleneck : null;
+-  const one = slow ? { gen: slow.gen, gen_max: slow.gen_max, width: slow.width, width_max: slow.width_max }
+-                   : { gen: hw.gpu_pcie_gen, gen_max: hw.gpu_pcie_gen_max, width: hw.gpu_pcie_width, width_max: hw.gpu_pcie_width_max };
+-  const gen = one.gen_max || one.gen;
+-  const width = one.width ? `x${one.width}` + (one.width_max > one.width ? ` of x${one.width_max}` : "") : "";
+-  const rx = hw.gpu_pcie_rx_mb == null ? ""
+-           : `${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
+-  setMetric("pcie", gen ? `Gen${gen}` : null, width,
+-            multi ? `${per(link)}${rx ? ` · ${rx} total` : ""}`
+-                  : rx === "" ? (unread(gen || null) ? "not available" : "") : `to GPU ${rx}` +
+-                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
+-            unread(gen || null) ? st.gpu_note : "");
+-  spark("sp-pcie", h.gpu_pcie_rx_mb);
++  // PCIe, or NVLink where the cards report NVLink throughput counters: NVLink machines (AC922, GH200/LDGX) carry the
++  // tensor and host<->GPU traffic over NVLink, while the PCIe link is control only and reads Gen3 x2 at ~0 MB/s.  The
++  // card then shows NVLink Rx/Tx (summed over all links of all cards); machines without those counters keep the PCIe card.
++  const nvlink = hw.gpu_nvlink === true || hw.gpu_nvlink_rx_mb != null || hw.gpu_nvlink_tx_mb != null;
++  const nlbl = $("ml-pcie");
++  if (nlbl && nlbl.lastChild && nlbl.lastChild.nodeType === 3) nlbl.lastChild.nodeValue = nvlink ? "NVLink" : "PCIe";
++  if (nvlink) {
++    const rate = (v) => v == null ? "–" : v >= 1024 ? `${fmt(v / 1024, 2)} GB/s` : `${fmt(v, v < 10 ? 1 : 0)} MB/s`;
++    const nrx = hw.gpu_nvlink_rx_mb, ntx = hw.gpu_nvlink_tx_mb;
++    const big = nrx != null && nrx >= 1024;
++    setMetric("pcie", nrx == null ? null : big ? fmt(nrx / 1024, 2) : fmt(nrx, nrx < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
++              `Tx ${rate(ntx)}` + (multi ? ` · ${hw.gpus.length} cards` : ""),
++              "NVLink data payload (GPU-GPU and CPU-GPU), summed over all links");
++  } else {
++    // a card that runs narrower than it could - capped to x8 in a x16 slot, or trained down by the board - says both,
++    // because the narrow number alone reads as a link someone chose
++    const link = (g) => { const v = g.pcie_gen_max || g.pcie_gen;
++                          return v ? `Gen${v}${g.pcie_width ? ` x${g.pcie_width}` +
++                                 (g.pcie_width_max > g.pcie_width ? ` of x${g.pcie_width_max}` : "") : ""}` : "–"; };
++    // the big number with several cards: the one card whose link carries the least (gpu_pcie_bottleneck); the top-level fields are card 0's
++    const slow = multi && hw.gpu_pcie_bottleneck ? hw.gpu_pcie_bottleneck : null;
++    const one = slow ? { gen: slow.gen, gen_max: slow.gen_max, width: slow.width, width_max: slow.width_max }
++                     : { gen: hw.gpu_pcie_gen, gen_max: hw.gpu_pcie_gen_max, width: hw.gpu_pcie_width, width_max: hw.gpu_pcie_width_max };
++    const gen = one.gen_max || one.gen;
++    const width = one.width ? `x${one.width}` + (one.width_max > one.width ? ` of x${one.width_max}` : "") : "";
++    const rx = hw.gpu_pcie_rx_mb == null ? ""
++             : `${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
++    setMetric("pcie", gen ? `Gen${gen}` : null, width,
++              multi ? `${per(link)}${rx ? ` · ${rx} total` : ""}`
++                    : rx === "" ? (unread(gen || null) ? "not available" : "") : `to GPU ${rx}` +
++                    (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
++              unread(gen || null) ? st.gpu_note : "");
++  }
++  spark("sp-pcie", nvlink ? h.gpu_nvlink_rx_mb : h.gpu_pcie_rx_mb);
+   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
+   spark("sp-cpu", h.cpu, 100);
+   if (hw.disk_read_mb == null) {
